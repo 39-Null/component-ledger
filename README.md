@@ -11,6 +11,16 @@ The grader command is `wasm:submission.wasm`. OpenAI Codex designed, implemented
 compiled and tested this submission, including the test tooling and documentation.
 The account holder authorized the entry. The project uses the [MIT license](LICENSE).
 
+The [scored release](https://github.com/39-Null/component-ledger/commit/9edd5a2a87f0d3993baf2849b763a6766cff0401) earned 90/90 in automatic grading.
+The current branch includes a smaller parser and a reproducible comparison.
+Only the linked release has that score.
+
+In 1,800 additional generated files, the new parser returned identical JSON
+and used 43.32% less total Wasmtime fuel than the scored release. The compiled
+module shrank from 14,197 to 10,095 bytes without changing the four-page
+memory limit. Fuel measures engine work on these inputs. See [TESTS.md](TESTS.md)
+for inputs, limits and a replay command.
+
 ## Try it
 
 Use Python 3.11 or later in a virtual environment. The included module is ready
@@ -62,6 +72,18 @@ collisions. The audit assumes well-formed CSV quoting and does not infer
 reference ranges, repair broken quotes or compare placement counts with purchase
 quantities.
 
+## Parsing strategy
+
+A byte classification table identifies delimiters, line endings, quotes and
+reference separators. Simple fields stop at the first boundary. A separate
+loop handles doubled quotes and mixed quoted spans. Offsets into the 64 KiB
+input describe the selected fields. An empty trailing field at offset 65,536
+is represented by a zero-length slice at zero.
+
+The part and reference indexes use separate sets of 1,024 buckets. Chains
+share a fixed pool of entries. A bucket match always triggers a check of the
+actual field bytes after ASCII case folding.
+
 ## WebAssembly interface and limits
 
 The module exports `memory` and `solve(input, length, output, capacity) -> i32`.
@@ -77,7 +99,7 @@ failure. Ignore the contents of the output buffer in that case.
   CSV unquoting keeps prior spans valid and avoids per-cell allocations.
 * Page four holds the call stack, static text and a fixed pool for 6,144
   distinct part and reference keys combined. The two lookup namespaces share
-  the pool. Bucket heads are reset on every call. The module has no imports,
+  the pool. A fresh per-call bitset marks active buckets. The module has no imports,
   function table, allocator or memory growth.
 * Invalid UTF-8, invalid windows, index exhaustion and insufficient space for a
   complete report return zero. Large numbers of errors can exceed an 8 KiB host

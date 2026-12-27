@@ -1,6 +1,7 @@
 """Build Component Ledger with Rust and wasmtime-py. No runtime dependencies."""
 from pathlib import Path
 import subprocess
+import argparse
 import tempfile
 import wasmtime as wt
 
@@ -64,6 +65,13 @@ def link(data):
         if name == b'solve' and kind == 0:
             solve = index
     declarations = '(import "link" "preceding" (func))\n' * solve
+    # Each burst is guarded by i + 32 <= n. The tail loop below still
+    # handles all non-multiples, including inputs shorter than 32 bytes.
+    burst = '\n              '.join(
+        f'(i64.store offset={131072 + k} align=1 (local.get $i) '
+        f'(i64.load offset={k} align=1 (i32.add (local.get $i) (local.get $src))))'
+        for k in range(0, 32, 8)
+    )
     adapter = wt.wat2wasm(f"""(module
         {declarations}
         (import "link" "core" (func $core (param i32 i32 i32 i32) (result i32)))
@@ -73,7 +81,22 @@ def link(data):
           (if (i32.gt_u (local.get $n) (i32.const 65536)) (then (return (i32.const 0))))
           (if (i32.gt_u (local.get $src) (i32.sub (i32.const 131072) (local.get $n)))
             (then (return (i32.const 0))))
-          ;; Stage into page 3. The guest never interprets address 0 as a Rust pointer.
+          ;; The input lies in pages 1 and 2. Copy each complete eight-byte
+          ;; word to disjoint page 3 before handling the final 0..7 bytes.
+          ;; Explicit align=1 permits any valid caller offset in Wasm MVP.
+          (block $tail_words
+            (loop $burst
+              (br_if $tail_words (i32.gt_u (i32.add (local.get $i) (i32.const 32)) (local.get $n)))
+              {burst}
+              (local.set $i (i32.add (local.get $i) (i32.const 32)))
+              (br $burst)))
+          (block $tail
+            (loop $words
+              (br_if $tail (i32.gt_u (i32.add (local.get $i) (i32.const 8)) (local.get $n)))
+              (i64.store offset=131072 align=1 (local.get $i)
+                 (i64.load align=1 (i32.add (local.get $i) (local.get $src))))
+              (local.set $i (i32.add (local.get $i) (i32.const 8)))
+              (br $words)))
           (block $done
             (loop $copy
               (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
@@ -102,16 +125,20 @@ def link(data):
 
 
 if __name__ == '__main__':
+    options = argparse.ArgumentParser()
+    options.add_argument('--opt', choices=('s','z','2','3'), default='s')
+    flags = options.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'core.wasm'
         # With wasm-ld's stack-first layout the stack starts at 204800 and
         # descends, leaving 8 KiB above page 3 for the Rust call stack. All
         # linked data, including the fixed index, follows the stack pointer.
         subprocess.run(['rustc', '--edition=2024', '--target=wasm32-unknown-unknown',
-                        '--crate-type=cdylib', '-Copt-level=s', '-Cpanic=abort',
+                        '--crate-type=cdylib', '-Copt-level='+flags.opt, '-Cpanic=abort',
                         '-Cstrip=symbols', '-Clto=fat', '-Ccodegen-units=1',
                         '-Ctarget-cpu=mvp', '-Ctarget-feature=-bulk-memory,-bulk-memory-opt',
                         '-Clink-arg=-zstack-size=204800', '-Clink-arg=--stack-first',
+                        '-Clink-arg=--compress-relocations', '-Clink-arg=--strip-debug',
                         '-Clink-arg=--initial-memory=262144', '-Clink-arg=--max-memory=262144',
                         '--remap-path-prefix', str(ROOT) + '=.', 'ledger.rs', '-o', str(path)],
                        check=True, cwd=ROOT)
